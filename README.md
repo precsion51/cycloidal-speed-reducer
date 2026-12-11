@@ -121,6 +121,10 @@ Run on every execution, on the analytic curve rather than the exported mesh:
   housing against the base. Largest intersection: 0.0000 mm³.
 - **Every exported solid is valid** and re-imports from STEP as a single solid
   (17 in the assembly).
+- **Impossible parameters are rejected up front.** Shrink the disc bore until
+  the eccentric boss no longer fits, or let the output holes break through the
+  disc outline, and the model raises a clear error instead of quietly exporting
+  broken geometry.
 
 Not checked, and worth knowing before trusting it as hardware:
 

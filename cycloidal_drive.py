@@ -1,73 +1,108 @@
 """
-Cycloidal speed reducer — parametric CAD model (CadQuery).
+Cycloidal speed reducer — parametric CAD model.
 
-An 11:1 single-stage cycloidal reducer, sized to be 3D-printed and turned by
-hand. Change the parameters in `Params` and the whole gear set rebuilds: the
-disc profile, the housing bore, the roller circle and the output pin circle
-all follow from the same four numbers (lobes, pin circle, eccentricity,
-roller radius).
+This module builds an 11:1 single-stage cycloidal reducer and writes it out as
+STEP (for CAD) and STL (for printing). The whole gear set is derived from four
+numbers — lobe count, pin circle radius, eccentricity and roller radius — so
+changing one of them rebuilds the geometry consistently instead of forcing a
+redraw.
 
-    python cycloidal_drive.py             # geometry check + STEP/STL exports
-    python cycloidal_drive.py --check     # geometry check only
+How a cycloidal reducer works, in one paragraph: the disc has one lobe fewer
+than the ring has pins. The input shaft is eccentric, so instead of spinning
+the disc wobbles around the pin ring, and each lobe rolls against the pins as
+it goes. Because there is one fewer lobe than pin, one input revolution drags
+the disc backwards by exactly one lobe — an 11:1 reduction in this case — and
+a set of pins on the output plate carries that slow rotation out.
+
+Usage:
+    python cycloidal_drive.py               # verify, then write STEP + STL
+    python cycloidal_drive.py --check       # verify only, write nothing
+    python cycloidal_drive.py --out build   # write somewhere else
 
 Requires cadquery >= 2.4 (pip install cadquery).
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import cadquery as cq
 
+Point = tuple[float, float]
 
-# ----------------------------------------------------------------------------
-# Parameters (millimetres)
-# ----------------------------------------------------------------------------
+# Display colours, as (r, g, b) from 0 to 1. The assembly and the preview
+# renderer both read these, so a part is the same colour everywhere.
+PART_COLOURS: dict[str, tuple[float, float, float]] = {
+    "base_plate": (0.42, 0.45, 0.50),
+    "ring_housing": (0.60, 0.63, 0.67),
+    "roller": (0.85, 0.55, 0.32),
+    "cycloidal_disc": (0.87, 0.42, 0.24),
+    "eccentric_cam": (0.52, 0.56, 0.60),
+    "output_plate": (0.80, 0.74, 0.60),
+}
+
+
+# ---------------------------------------------------------------------------
+# Design parameters
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Params:
-    # --- gear set: these four numbers define the ratio and the disc outline --
-    lobes: int = 11                   # N   lobes on the cycloidal disc
-    pin_radius_circle: float = 34.0   # R   radius of the ring-pin circle
-    eccentricity: float = 1.2         # e   input eccentric offset
-    roller_radius: float = 4.0        # pr  ring-pin (roller) radius
+    """
+    Every dimension in the model, in millimetres.
 
-    # --- cycloidal disc -----------------------------------------------------
+    The first four fields are the gear set itself: change one and the disc
+    outline, the housing bore, the roller positions and the output pin circle
+    all follow. The rest are the surrounding structure, which is free to be
+    any size that fits around the gear set.
+    """
+
+    # -- the gear set: these four decide the ratio and the disc shape --------
+    lobes: int = 11
+    pin_radius_circle: float = 34.0
+    eccentricity: float = 1.2
+    roller_radius: float = 4.0
+
+    # -- cycloidal disc ------------------------------------------------------
     disc_thickness: float = 9.0
-    disc_bore: float = 30.0           # must clear the eccentric boss + offset
-    out_hole_radius: float = 3.6      # clearance holes for the output pins
-    out_hole_circle: float = 22.5     # radius those holes sit on
+    disc_bore: float = 30.0            # large enough for the eccentric boss
+    out_hole_radius: float = 3.6       # clearance holes for the output pins
+    out_hole_circle: float = 22.5      # radius those holes sit on
     out_hole_count: int = 6
+    disc_lift: float = 1.5             # axial gap between disc and base plate
 
-    # --- housing ------------------------------------------------------------
+    # -- ring housing --------------------------------------------------------
     housing_wall: float = 6.0
     housing_height: float = 12.0
     bolt_hole_radius: float = 1.7
     bolt_circle: float = 40.0
 
-    # --- eccentric input cam ------------------------------------------------
+    # -- eccentric input cam -------------------------------------------------
     shaft_radius: float = 5.0
-    boss_radius: float = 13.2         # runs inside the disc bore
+    boss_radius: float = 13.2          # runs inside the disc bore
     boss_height: float = 9.0
     shaft_length: float = 40.0
-    boss_z_offset: float = 4.5        # boss position along the shaft
+    boss_z_offset: float = 4.5         # where the boss sits along the shaft
 
-    # --- output plate -------------------------------------------------------
+    # -- output plate --------------------------------------------------------
     out_plate_radius: float = 26.0
     out_plate_thickness: float = 5.0
     out_pin_radius: float = 3.5
     out_pin_length: float = 10.0
 
-    # --- base plate ---------------------------------------------------------
+    # -- base plate ----------------------------------------------------------
     base_thickness: float = 5.0
 
-    # --- fits ---------------------------------------------------------------
-    clearance: float = 0.20           # diametral slack on running fits
-    samples_per_lobe: int = 60        # disc outline sampling (0.004 mm chord error)
+    # -- fits and sampling ---------------------------------------------------
+    clearance: float = 0.20            # slack on running fits, not a tolerance study
+    samples_per_lobe: int = 60         # disc outline resolution, see disc_profile()
 
+    # -- derived quantities --------------------------------------------------
     @property
     def pin_count(self) -> int:
-        """Ring pins = lobes + 1. This off-by-one is what produces the ratio."""
+        """Ring pins. One more than the lobe count — that off-by-one is the ratio."""
         return self.lobes + 1
 
     @property
@@ -76,7 +111,7 @@ class Params:
 
     @property
     def housing_bore(self) -> float:
-        """Rollers run against this bore: pin circle plus one roller."""
+        """The rollers run against this bore, so it is the pin circle plus a roller."""
         return self.pin_radius_circle + self.roller_radius
 
     @property
@@ -84,138 +119,233 @@ class Params:
         return self.housing_bore + self.housing_wall
 
     @property
-    def disc_radius_range(self) -> tuple[float, float]:
-        pr, e, R = self.roller_radius, self.eccentricity, self.pin_radius_circle
-        return (R - pr - 2 * e, R - pr)
+    def disc_radius_min(self) -> float:
+        """Innermost point of the disc outline (between two lobes)."""
+        return self.pin_radius_circle - self.roller_radius - 2 * self.eccentricity
+
+    @property
+    def disc_radius_max(self) -> float:
+        """Outermost point of the disc outline (a lobe tip)."""
+        return self.pin_radius_circle - self.roller_radius
+
+    def __post_init__(self) -> None:
+        """
+        Reject combinations that cannot be assembled.
+
+        These are the mistakes that are easy to make when editing the numbers
+        above, and each one produces geometry that looks plausible in a viewer
+        but is physically impossible.
+        """
+        if self.lobes < 3:
+            raise ValueError("a cycloidal disc needs at least 3 lobes")
+
+        # The eccentric boss has to turn freely inside the disc bore. Its
+        # outermost point is boss_radius + eccentricity from the shaft axis.
+        needed_bore = 2 * (self.boss_radius + self.eccentricity + self.clearance)
+        if self.disc_bore < needed_bore:
+            raise ValueError(
+                f"disc_bore {self.disc_bore} mm is too small: the eccentric boss "
+                f"sweeps a circle of {needed_bore:.1f} mm"
+            )
+
+        # The output holes must sit between the bore and the outer lobes.
+        if self.out_hole_circle - self.out_hole_radius <= self.disc_bore / 2:
+            raise ValueError("output holes break into the disc bore")
+        if self.out_hole_circle + self.out_hole_radius >= self.disc_radius_min:
+            raise ValueError(
+                "output holes break through the disc outline: they need to fit "
+                f"inside {self.disc_radius_min:.1f} mm"
+            )
+
+        # The output pins have to land inside the plate that carries them.
+        if self.out_hole_circle + self.out_pin_radius > self.out_plate_radius:
+            raise ValueError("output pins overhang the output plate")
+
+        # The eccentric boss should fill the disc thickness, or the disc will
+        # rock on it.
+        if self.boss_height < self.disc_thickness:
+            raise ValueError("eccentric boss is thinner than the disc")
 
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # The disc outline
-# ----------------------------------------------------------------------------
-def disc_profile(p: Params, samples_per_lobe: int | None = None) -> list[tuple[float, float]]:
+# ---------------------------------------------------------------------------
+def disc_profile(p: Params, samples_per_lobe: int | None = None) -> list[Point]:
     """
-    Closed outline of the cycloidal disc.
+    Closed outline of the cycloidal disc, as (x, y) points in order.
 
-    An epitrochoid of N lobes is generated by the N+1 ring pins, then offset
-    inward so the disc rolls on the pins instead of cutting into them. The
-    offset radius is (pr + e); with that choice the curve is tangent to every
-    pin it touches and crosses none of them, which `check_profile()` verifies
-    numerically rather than takes on trust.
+    The curve is an epitrochoid generated by the ring pins, offset inward so
+    the disc rolls on the pins rather than cutting through them. The offset
+    radius is (roller_radius + eccentricity): with that choice the curve is
+    tangent to every pin it touches, which check_profile() confirms
+    numerically instead of taking on trust.
+
+    The result is a polyline, not a spline, and that is deliberate. A spline
+    fitted through these same points bulges between them and gains about 2.4%
+    of section area; the polyline stays within 0.004 mm of the analytic curve
+    at the default 60 samples per lobe.
     """
-    n = samples_per_lobe or p.samples_per_lobe
-    N, R, e = p.lobes, p.pin_radius_circle, p.eccentricity
-    off = p.roller_radius + e
+    n_per_lobe = samples_per_lobe or p.samples_per_lobe
+    n_lobes = p.lobes
+    pin_circle = p.pin_radius_circle
+    eccentricity = p.eccentricity
+    offset = p.roller_radius + eccentricity
 
-    steps = N * n
-    pts: list[tuple[float, float]] = []
-    for i in range(steps):
-        t = 2.0 * math.pi * i / steps
+    step_count = n_lobes * n_per_lobe
+    points: list[Point] = []
+
+    for i in range(step_count):
+        t = 2.0 * math.pi * i / step_count
+
+        # Normal direction of the epitrochoid at parameter t. Offsetting along
+        # this direction by the roller radius is what turns the raw pin-centre
+        # curve into the surface the disc actually presents to the pins.
         phi = math.atan2(
-            math.sin((1 - N) * t),
-            (R / (e * N)) - math.cos((1 - N) * t),
+            math.sin((1 - n_lobes) * t),
+            (pin_circle / (eccentricity * n_lobes)) - math.cos((1 - n_lobes) * t),
         )
-        x = R * math.cos(t) - off * math.cos(t + phi) - e * math.cos(N * t)
-        y = -R * math.sin(t) + off * math.sin(t + phi) + e * math.sin(N * t)
-        pts.append((x, y))
-    return pts
+
+        x = (
+            pin_circle * math.cos(t)
+            - offset * math.cos(t + phi)
+            - eccentricity * math.cos(n_lobes * t)
+        )
+        y = (
+            -pin_circle * math.sin(t)
+            + offset * math.sin(t + phi)
+            + eccentricity * math.sin(n_lobes * t)
+        )
+        points.append((x, y))
+
+    return points
 
 
-def check_profile(p: Params) -> dict:
-    """Independent numeric check on the analytic curve: touch the pins, never cross."""
-    pts = disc_profile(p, samples_per_lobe=240)
-    pins = [
-        (
-            p.pin_radius_circle * math.cos(2 * math.pi * k / p.pin_count),
-            p.pin_radius_circle * math.sin(2 * math.pi * k / p.pin_count),
-        )
-        for k in range(p.pin_count)
+def pin_centres(p: Params) -> list[Point]:
+    """XY centres of the ring pins, evenly spaced on the pin circle."""
+    return points_on_circle(p.pin_count, p.pin_radius_circle)
+
+
+@dataclass(frozen=True)
+class ProfileCheck:
+    """What check_profile() measured, in one object rather than a bare dict."""
+
+    samples: int
+    min_clearance: float
+    roller_radius: float
+    radius_min: float
+    radius_max: float
+
+    @property
+    def penetration(self) -> float:
+        """How far the outline crosses into a pin. Must be zero."""
+        return self.roller_radius - self.min_clearance
+
+    @property
+    def is_clear(self) -> bool:
+        return self.penetration < 1e-3
+
+
+def check_profile(p: Params) -> ProfileCheck:
+    """
+    Measure the analytic outline against the pins it has to run on.
+
+    This samples far more densely than the exported geometry, so it tests the
+    mathematics rather than the tessellation. If the disc crosses a pin the
+    mechanism cannot turn, so this is the check that matters most.
+    """
+    points = disc_profile(p, samples_per_lobe=240)
+    centres = pin_centres(p)
+
+    min_clearance = min(
+        min(math.hypot(x - cx, y - cy) for cx, cy in centres) for x, y in points
+    )
+    radii = [math.hypot(x, y) for x, y in points]
+
+    return ProfileCheck(
+        samples=len(points),
+        min_clearance=min_clearance,
+        roller_radius=p.roller_radius,
+        radius_min=min(radii),
+        radius_max=max(radii),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Small helpers shared by the part builders
+# ---------------------------------------------------------------------------
+def points_on_circle(count: int, radius: float, phase: float = 0.0) -> list[Point]:
+    """`count` evenly spaced points on a circle, starting at `phase` radians."""
+    return [
+        (radius * math.cos(phase + 2 * math.pi * k / count),
+         radius * math.sin(phase + 2 * math.pi * k / count))
+        for k in range(count)
     ]
-    dmin = min(min(math.hypot(x - cx, y - cy) for cx, cy in pins) for x, y in pts)
-    radii = [math.hypot(x, y) for x, y in pts]
-    return {
-        "samples": len(pts),
-        "min_clearance": dmin,
-        "roller_radius": p.roller_radius,
-        "penetration": p.roller_radius - dmin,
-        "radius_min": min(radii),
-        "radius_max": max(radii),
-    }
 
 
-# ----------------------------------------------------------------------------
-# Parts
-# ----------------------------------------------------------------------------
-def cycloidal_disc(p: Params) -> cq.Workplane:
-    holes = [
-        (
-            p.out_hole_circle * math.cos(2 * math.pi * k / p.out_hole_count),
-            p.out_hole_circle * math.sin(2 * math.pi * k / p.out_hole_count),
-        )
-        for k in range(p.out_hole_count)
-    ]
+def drill_through(part: cq.Workplane, centres: list[Point], radius: float) -> cq.Workplane:
+    """Cut a vertical hole of `radius` at each XY centre, through the whole part."""
     return (
+        part.faces(">Z")
+        .workplane()
+        .pushPoints(centres)
+        .circle(radius)
+        .cutThruAll()
+    )
+
+
+def extrude_up(part: cq.Workplane, centres: list[Point], radius: float,
+               height: float) -> cq.Workplane:
+    """Add a cylinder of `radius` and `height` at each XY centre, upward from the top face."""
+    return (
+        part.faces(">Z")
+        .workplane()
+        .pushPoints(centres)
+        .circle(radius)
+        .extrude(height)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parts
+# ---------------------------------------------------------------------------
+def cycloidal_disc(p: Params) -> cq.Workplane:
+    """The lobed disc: outline, centre bore for the eccentric boss, output holes."""
+    disc = (
         cq.Workplane("XY")
         .polyline(disc_profile(p))
         .close()
         .extrude(p.disc_thickness)
-        .faces(">Z")
-        .workplane()
-        .circle(p.disc_bore / 2)
-        .cutThruAll()
-        .faces(">Z")
-        .workplane()
-        .pushPoints(holes)
-        .circle(p.out_hole_radius)
-        .cutThruAll()
+    )
+    disc = drill_through(disc, [(0.0, 0.0)], p.disc_bore / 2)
+    return drill_through(
+        disc, points_on_circle(p.out_hole_count, p.out_hole_circle), p.out_hole_radius
     )
 
 
 def ring_housing(p: Params) -> cq.Workplane:
-    bolts = [
-        (
-            p.bolt_circle * math.cos(2 * math.pi * k / p.out_hole_count),
-            p.bolt_circle * math.sin(2 * math.pi * k / p.out_hole_count),
-        )
-        for k in range(p.out_hole_count)
-    ]
-    return (
+    """Annulus the rollers run against, with bolt holes for the base plate."""
+    housing = (
         cq.Workplane("XY")
         .circle(p.housing_outer)
         .circle(p.housing_bore)
         .extrude(p.housing_height)
-        .faces(">Z")
-        .workplane()
-        .pushPoints(bolts)
-        .circle(p.bolt_hole_radius)
-        .cutThruAll()
+    )
+    return drill_through(
+        housing, points_on_circle(p.out_hole_count, p.bolt_circle), p.bolt_hole_radius
     )
 
 
 def base_plate(p: Params) -> cq.Workplane:
-    bolts = [
-        (
-            p.bolt_circle * math.cos(2 * math.pi * k / p.out_hole_count),
-            p.bolt_circle * math.sin(2 * math.pi * k / p.out_hole_count),
-        )
-        for k in range(p.out_hole_count)
-    ]
-    return (
-        cq.Workplane("XY")
-        .circle(p.housing_outer)
-        .extrude(p.base_thickness)
-        .faces(">Z")
-        .workplane()
-        .circle(p.shaft_radius + p.clearance / 2)
-        .cutThruAll()
-        .faces(">Z")
-        .workplane()
-        .pushPoints(bolts)
-        .circle(p.bolt_hole_radius)
-        .cutThruAll()
+    """Bottom plate: closes the housing and carries the input shaft."""
+    plate = cq.Workplane("XY").circle(p.housing_outer).extrude(p.base_thickness)
+    plate = drill_through(plate, [(0.0, 0.0)], p.shaft_radius + p.clearance / 2)
+    return drill_through(
+        plate, points_on_circle(p.out_hole_count, p.bolt_circle), p.bolt_hole_radius
     )
 
 
 def roller(p: Params) -> cq.Workplane:
+    """One ring pin. Modelled as a loose roller; the assembly uses twelve."""
     return (
         cq.Workplane("XY")
         .circle(p.roller_radius - p.clearance / 2)
@@ -224,8 +354,14 @@ def roller(p: Params) -> cq.Workplane:
 
 
 def eccentric_cam(p: Params) -> cq.Workplane:
-    """Input shaft with an offset boss — the boss axis sits e from the shaft axis."""
+    """
+    Input shaft with an offset boss.
+
+    The boss axis sits one eccentricity from the shaft axis, which is what
+    turns rotation into the wobble the disc needs.
+    """
     shaft = cq.Workplane("XY").circle(p.shaft_radius).extrude(p.shaft_length)
+
     boss = (
         cq.Workplane("XY")
         .workplane(offset=p.boss_z_offset)
@@ -233,114 +369,100 @@ def eccentric_cam(p: Params) -> cq.Workplane:
         .circle(p.boss_radius - p.clearance / 2)
         .extrude(p.boss_height)
     )
+
     return shaft.union(boss)
 
 
 def output_plate(p: Params) -> cq.Workplane:
-    pins = [
-        (
-            p.out_hole_circle * math.cos(2 * math.pi * k / p.out_hole_count),
-            p.out_hole_circle * math.sin(2 * math.pi * k / p.out_hole_count),
-        )
-        for k in range(p.out_hole_count)
-    ]
-    return (
+    """Output plate with six pins that reach down through the disc's clearance holes."""
+    plate = (
         cq.Workplane("XY")
         .circle(p.out_plate_radius)
         .extrude(p.out_plate_thickness)
-        .faces(">Z")
-        .workplane()
-        .circle(p.shaft_radius + p.clearance)          # input shaft passes through
-        .cutThruAll()
-        .faces(">Z")
-        .workplane()
-        .pushPoints(pins)
-        .circle(p.out_pin_radius - p.clearance / 2)
-        .extrude(p.out_pin_length)
+    )
+    # The input shaft passes straight through the output plate.
+    plate = drill_through(plate, [(0.0, 0.0)], p.shaft_radius + p.clearance)
+
+    return extrude_up(
+        plate,
+        points_on_circle(p.out_hole_count, p.out_hole_circle),
+        p.out_pin_radius - p.clearance / 2,
+        p.out_pin_length,
     )
 
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Assembly
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+def stack_heights(p: Params) -> dict[str, float]:
+    """
+    Z position of each part in the running stack, measured from the top of the
+    base plate. Kept in one place so the parts cannot drift out of alignment.
+    """
+    return {
+        "base_plate": -p.base_thickness,
+        "ring_housing": 0.0,
+        "rollers": 0.0,
+        "cycloidal_disc": p.disc_lift,
+        "eccentric_cam": p.disc_lift - p.boss_z_offset,
+        "output_plate": p.housing_height,
+    }
+
+
 def build_assembly(p: Params) -> cq.Assembly:
-    """Stack everything in its running position: housing, rollers, disc, cam, output."""
-    assy = cq.Assembly(name="cycloidal_reducer")
+    """Every part, placed in its running position."""
+    z = stack_heights(p)
+    assembly = cq.Assembly(name="cycloidal_reducer")
 
-    disc_z = 1.5
-    plate_z = p.housing_height
-
-    assy.add(
+    assembly.add(
         base_plate(p),
         name="base_plate",
-        loc=cq.Location(cq.Vector(0, 0, -p.base_thickness)),
-        color=cq.Color(0.42, 0.45, 0.50),
+        loc=cq.Location(cq.Vector(0, 0, z["base_plate"])),
+        color=cq.Color(*PART_COLOURS["base_plate"]),
     )
-    assy.add(ring_housing(p), name="ring_housing", color=cq.Color(0.60, 0.63, 0.67))
+    assembly.add(
+        ring_housing(p),
+        name="ring_housing",
+        loc=cq.Location(cq.Vector(0, 0, z["ring_housing"])),
+        color=cq.Color(*PART_COLOURS["ring_housing"]),
+    )
 
-    for k in range(p.pin_count):
-        a = 2 * math.pi * k / p.pin_count
-        assy.add(
+    for index, (cx, cy) in enumerate(pin_centres(p)):
+        assembly.add(
             roller(p),
-            name=f"roller_{k:02d}",
-            loc=cq.Location(
-                cq.Vector(p.pin_radius_circle * math.cos(a), p.pin_radius_circle * math.sin(a), 0)
-            ),
-            color=cq.Color(0.85, 0.55, 0.32),
+            name=f"roller_{index:02d}",
+            loc=cq.Location(cq.Vector(cx, cy, z["rollers"])),
+            color=cq.Color(*PART_COLOURS["roller"]),
         )
 
-    assy.add(
+    assembly.add(
         cycloidal_disc(p),
         name="cycloidal_disc",
-        loc=cq.Location(cq.Vector(0, 0, disc_z)),
-        color=cq.Color(0.87, 0.42, 0.24),
+        loc=cq.Location(cq.Vector(0, 0, z["cycloidal_disc"])),
+        color=cq.Color(*PART_COLOURS["cycloidal_disc"]),
     )
-    assy.add(
+    assembly.add(
         eccentric_cam(p),
         name="eccentric_cam",
-        loc=cq.Location(cq.Vector(0, 0, disc_z - p.boss_z_offset)),
-        color=cq.Color(0.52, 0.56, 0.60),
+        loc=cq.Location(cq.Vector(0, 0, z["eccentric_cam"])),
+        color=cq.Color(*PART_COLOURS["eccentric_cam"]),
     )
-    assy.add(
+    assembly.add(
         output_plate(p),
         name="output_plate",
-        loc=cq.Location(cq.Vector(0, 0, plate_z)),
-        color=cq.Color(0.80, 0.74, 0.60),
+        loc=cq.Location(cq.Vector(0, 0, z["output_plate"])),
+        color=cq.Color(*PART_COLOURS["output_plate"]),
     )
-    return assy
+
+    return assembly
 
 
-# ----------------------------------------------------------------------------
-# Main
-# ----------------------------------------------------------------------------
-if __name__ == "__main__":
-    import os
-    import sys
-
-    p = Params()
-    chk = check_profile(p)
-    lo, hi = p.disc_radius_range
-
-    print(f"cycloidal reducer — {p.lobes}:1 reduction, {p.pin_count} ring pins")
-    print(f"  disc outline          {chk['samples']} points, sampled every "
-          f"{360 / (p.lobes * p.samples_per_lobe):.2f} deg")
-    print(f"  disc radius           {chk['radius_min']:.2f} .. {chk['radius_max']:.2f} mm "
-          f"(predicted {lo:.2f} .. {hi:.2f})")
-    print(f"  min clearance to pin  {chk['min_clearance']:.4f} mm  "
-          f"(roller radius {p.roller_radius:.2f})")
-    print(f"  penetration           {max(0.0, chk['penetration']):.6f} mm")
-
-    assert chk["penetration"] < 1e-3, "disc profile crosses the ring pins"
-    assert abs(chk["radius_max"] - hi) < 1e-6 and abs(chk["radius_min"] - lo) < 1e-6, \
-        "disc outline does not match the analytic radius range"
-
-    if "--check" in sys.argv:
-        raise SystemExit(0)
-
-    os.makedirs("exports/step", exist_ok=True)
-    os.makedirs("exports/stl", exist_ok=True)
-
-    parts = {
+# ---------------------------------------------------------------------------
+# Export and command line
+# ---------------------------------------------------------------------------
+def part_builders(p: Params) -> dict[str, cq.Workplane]:
+    """The single-instance parts, by the name they are written out under."""
+    return {
         "cycloidal_disc": cycloidal_disc(p),
         "ring_housing": ring_housing(p),
         "base_plate": base_plate(p),
@@ -348,14 +470,97 @@ if __name__ == "__main__":
         "eccentric_cam": eccentric_cam(p),
         "output_plate": output_plate(p),
     }
-    for name, shape in parts.items():
-        cq.exporters.export(shape, f"exports/step/{name}.step")
-        cq.exporters.export(shape, f"exports/stl/{name}.stl", tolerance=0.05)
-        print(f"  wrote exports/step/{name}.step  +  exports/stl/{name}.stl")
 
-    assy = build_assembly(p)
+
+def export_all(p: Params, out_dir: Path) -> list[Path]:
+    """Write STEP and STL for every part, plus the assembled STEP. Returns what it wrote."""
+    step_dir = out_dir / "step"
+    stl_dir = out_dir / "stl"
+    step_dir.mkdir(parents=True, exist_ok=True)
+    stl_dir.mkdir(parents=True, exist_ok=True)
+
+    written: list[Path] = []
+
+    for name, shape in part_builders(p).items():
+        step_path = step_dir / f"{name}.step"
+        stl_path = stl_dir / f"{name}.stl"
+        cq.exporters.export(shape, str(step_path))
+        cq.exporters.export(shape, str(stl_path), tolerance=0.05)
+        written += [step_path, stl_path]
+
+    assembly_path = step_dir / "cycloidal_reducer_assembly.step"
+    assembly = build_assembly(p)
     try:
-        assy.export("exports/step/cycloidal_reducer_assembly.step")
-    except AttributeError:                                   # cadquery < 2.6
-        assy.save("exports/step/cycloidal_reducer_assembly.step")
-    print("  wrote exports/step/cycloidal_reducer_assembly.step")
+        assembly.export(str(assembly_path))
+    except AttributeError:
+        # cadquery older than 2.6 only had Assembly.save()
+        assembly.save(str(assembly_path))
+    written.append(assembly_path)
+
+    return written
+
+
+def report(p: Params, check: ProfileCheck) -> str:
+    """The human-readable verification summary printed by main()."""
+    angle_step = 360 / check.samples
+
+    outline = (
+        f"  disc outline        checked at {check.samples} points, "
+        f"one every {angle_step:.2f} deg\n"
+        f"                      exported at {p.samples_per_lobe} points per lobe"
+    )
+    radius = (
+        f"  disc radius         {check.radius_min:.2f} .. {check.radius_max:.2f} mm "
+        f"(formula gives {p.disc_radius_min:.2f} .. {p.disc_radius_max:.2f})"
+    )
+    clearance = (
+        f"  clearance to pins   {check.min_clearance:.4f} mm minimum, "
+        f"roller radius {p.roller_radius:.2f} mm"
+    )
+    penetration = f"  penetration         {max(0.0, check.penetration):.6f} mm"
+
+    header = f"cycloidal reducer — {p.ratio}:1 reduction, {p.pin_count} ring pins"
+    return f"{header}\n{outline}\n{radius}\n{clearance}\n{penetration}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the geometry and stop, without writing any files",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("exports"),
+        help="directory for STEP and STL output (default: exports)",
+    )
+    args = parser.parse_args(argv)
+
+    params = Params()
+    check = check_profile(params)
+    print(report(params, check))
+
+    if not check.is_clear:
+        print("\nFAILED: the disc outline crosses the ring pins.")
+        return 1
+
+    # The outline has a closed-form radius range; if the sampled curve misses
+    # it, the sampling or the offset is wrong.
+    if (abs(check.radius_max - params.disc_radius_max) > 1e-6
+            or abs(check.radius_min - params.disc_radius_min) > 1e-6):
+        print("\nFAILED: disc outline does not match its closed-form radius range.")
+        return 1
+
+    if args.check:
+        print("\ngeometry OK, nothing written (--check)")
+        return 0
+
+    written = export_all(params, args.out)
+    print(f"\nwrote {len(written)} files under {args.out}/")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
