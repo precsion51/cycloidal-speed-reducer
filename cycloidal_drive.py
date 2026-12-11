@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,10 +75,10 @@ class Params:
     disc_lift: float = 1.5             # axial gap between disc and base plate
 
     # -- ring housing --------------------------------------------------------
-    housing_wall: float = 6.0
+    housing_wall: float = 12.0        # wide enough for a bolt-boss ring
     housing_height: float = 12.0
-    bolt_hole_radius: float = 1.7
-    bolt_circle: float = 40.0
+    bolt_hole_radius: float = 1.7     # M3 clearance
+    bolt_circle: float = 44.0
 
     # -- eccentric input cam -------------------------------------------------
     shaft_radius: float = 5.0
@@ -94,6 +95,24 @@ class Params:
 
     # -- base plate ----------------------------------------------------------
     base_thickness: float = 5.0
+
+    # -- machined detail -----------------------------------------------------
+    # These do not change how the drive works; they are the features that make
+    # the parts look and behave like hardware instead of blocks: bosses to take
+    # the bolt load, counterbores so socket heads sit flush, a seat for the
+    # input bearing, a keyway so the shaft can drive something.
+    bolt_boss_radius: float = 4.5
+    bolt_boss_height: float = 3.5
+    counterbore_radius: float = 3.0
+    counterbore_depth: float = 2.0
+    bearing_seat_radius: float = 6.0
+    bearing_seat_depth: float = 3.0
+    keyway_width: float = 3.0
+    keyway_depth: float = 2.0
+    keyway_length: float = 12.0
+    hub_radius: float = 8.0
+    hub_height: float = 4.0
+    chamfer: float = 0.5
 
     # -- fits and sampling ---------------------------------------------------
     clearance: float = 0.20            # slack on running fits, not a tolerance study
@@ -165,6 +184,18 @@ class Params:
         # rock on it.
         if self.boss_height < self.disc_thickness:
             raise ValueError("eccentric boss is thinner than the disc")
+
+        # Machined detail has to fit in the material available.
+        if self.bolt_circle - self.bolt_boss_radius < self.housing_bore + 0.5:
+            raise ValueError("bolt bosses overlap the housing bore")
+        if self.bolt_circle + self.bolt_boss_radius > self.housing_outer - 0.5:
+            raise ValueError("bolt bosses overhang the outer edge")
+        if self.counterbore_radius >= self.bolt_boss_radius:
+            raise ValueError("counterbore is wider than its boss")
+        if self.keyway_depth >= self.shaft_radius:
+            raise ValueError("keyway is deeper than the shaft radius")
+        if self.hub_radius + 1.0 >= self.out_hole_circle - self.out_pin_radius:
+            raise ValueError("output hub runs into the output pins")
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +324,37 @@ def drill_through(part: cq.Workplane, centres: list[Point], radius: float) -> cq
     )
 
 
+def counterbore(part: cq.Workplane, centres: list[Point], radius: float,
+                depth: float) -> cq.Workplane:
+    """Recess a flat-bottomed pocket of `radius` and `depth` into the top face."""
+    return (
+        part.faces(">Z")
+        .workplane()
+        .pushPoints(centres)
+        .circle(radius)
+        .cutBlind(-depth)
+    )
+
+
+def break_edges(part: cq.Workplane, size: float) -> cq.Workplane:
+    """
+    Chamfer the top and bottom rim, the way a machined part would be deburred.
+
+    Only the outer rims are touched. Chamfering every edge on the lobed disc
+    outline would mean 660 short chamfers and a very slow, fragile solid, so
+    the disc keeps its sharp profile — which is also what a real one has,
+    since that edge is the working surface.
+    """
+    for face in (">Z", "<Z"):
+        try:
+            part = part.faces(face).edges().chamfer(size)
+        except Exception as exc:  # noqa: BLE001 — OCC raises its own error types
+            # A chamfer that cannot be built is cosmetic, not structural: warn
+            # and keep the solid rather than failing the whole export.
+            warnings.warn(f"chamfer skipped on the {face} face: {exc}", stacklevel=2)
+    return part
+
+
 def extrude_up(part: cq.Workplane, centres: list[Point], radius: float,
                height: float) -> cq.Workplane:
     """Add a cylinder of `radius` and `height` at each XY centre, upward from the top face."""
@@ -323,25 +385,45 @@ def cycloidal_disc(p: Params) -> cq.Workplane:
 
 
 def ring_housing(p: Params) -> cq.Workplane:
-    """Annulus the rollers run against, with bolt holes for the base plate."""
+    """
+    The ring the rollers run against.
+
+    Bolts pass through raised bosses with counterbores, so a socket head sits
+    flush with the top face and the load goes into the wall rather than the
+    thin flange.
+    """
+    bolts = points_on_circle(p.out_hole_count, p.bolt_circle)
+
     housing = (
         cq.Workplane("XY")
         .circle(p.housing_outer)
         .circle(p.housing_bore)
         .extrude(p.housing_height)
     )
-    return drill_through(
-        housing, points_on_circle(p.out_hole_count, p.bolt_circle), p.bolt_hole_radius
-    )
+    housing = extrude_up(housing, bolts, p.bolt_boss_radius, p.bolt_boss_height)
+    housing = drill_through(housing, bolts, p.bolt_hole_radius)
+    housing = counterbore(housing, bolts, p.counterbore_radius, p.counterbore_depth)
+
+    return break_edges(housing, p.chamfer)
 
 
 def base_plate(p: Params) -> cq.Workplane:
-    """Bottom plate: closes the housing and carries the input shaft."""
+    """
+    Bottom plate: closes the housing and carries the input shaft.
+
+    It gets a bearing seat around the shaft bore and counterbores under the
+    bolt heads, so the plate can be clamped flat without the fasteners
+    standing proud of the face.
+    """
+    bolts = points_on_circle(p.out_hole_count, p.bolt_circle)
+
     plate = cq.Workplane("XY").circle(p.housing_outer).extrude(p.base_thickness)
     plate = drill_through(plate, [(0.0, 0.0)], p.shaft_radius + p.clearance / 2)
-    return drill_through(
-        plate, points_on_circle(p.out_hole_count, p.bolt_circle), p.bolt_hole_radius
-    )
+    plate = counterbore(plate, [(0.0, 0.0)], p.bearing_seat_radius, p.bearing_seat_depth)
+    plate = drill_through(plate, bolts, p.bolt_hole_radius)
+    plate = counterbore(plate, bolts, p.counterbore_radius, p.counterbore_depth)
+
+    return break_edges(plate, p.chamfer)
 
 
 def roller(p: Params) -> cq.Workplane:
@@ -370,7 +452,20 @@ def eccentric_cam(p: Params) -> cq.Workplane:
         .extrude(p.boss_height)
     )
 
-    return shaft.union(boss)
+    shaft = shaft.union(boss)
+
+    # Keyway at the driven end: a slot milled into the shaft so a pulley or a
+    # coupling can be keyed to it rather than relying on friction.
+    keyway = (
+        cq.Workplane("XY")
+        .workplane(offset=p.shaft_length - p.keyway_length)
+        .center(p.shaft_radius - p.keyway_depth / 2, 0)
+        .box(p.keyway_depth, p.keyway_width, p.keyway_length,
+             centered=(True, True, False))
+    )
+    shaft = shaft.cut(keyway)
+
+    return break_edges(shaft, p.chamfer)
 
 
 def output_plate(p: Params) -> cq.Workplane:
@@ -380,15 +475,22 @@ def output_plate(p: Params) -> cq.Workplane:
         .circle(p.out_plate_radius)
         .extrude(p.out_plate_thickness)
     )
+
+    # A raised hub around the shaft bore stiffens the plate where the drive is
+    # taken off, and gives something for a coupling to land on.
+    plate = extrude_up(plate, [(0.0, 0.0)], p.hub_radius, p.hub_height)
+
     # The input shaft passes straight through the output plate.
     plate = drill_through(plate, [(0.0, 0.0)], p.shaft_radius + p.clearance)
 
-    return extrude_up(
+    plate = extrude_up(
         plate,
         points_on_circle(p.out_hole_count, p.out_hole_circle),
         p.out_pin_radius - p.clearance / 2,
         p.out_pin_length,
     )
+
+    return break_edges(plate, p.chamfer)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +504,7 @@ def stack_heights(p: Params) -> dict[str, float]:
     return {
         "base_plate": -p.base_thickness,
         "ring_housing": 0.0,
-        "rollers": 0.0,
+        "roller": 0.0,
         "cycloidal_disc": p.disc_lift,
         "eccentric_cam": p.disc_lift - p.boss_z_offset,
         "output_plate": p.housing_height,
@@ -431,7 +533,7 @@ def build_assembly(p: Params) -> cq.Assembly:
         assembly.add(
             roller(p),
             name=f"roller_{index:02d}",
-            loc=cq.Location(cq.Vector(cx, cy, z["rollers"])),
+            loc=cq.Location(cq.Vector(cx, cy, z["roller"])),
             color=cq.Color(*PART_COLOURS["roller"]),
         )
 

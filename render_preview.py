@@ -1,219 +1,409 @@
 """
-Preview images for the README.
+Preview renders for the README, drawn the way a CAD viewport draws them.
 
-Draws shaded orthographic views of the assembly straight from the CadQuery
-geometry, plus a 2D drawing of the disc outline. No external renderer and no
-GPU, so it runs anywhere CadQuery does. Writes into images/.
+The geometry is tessellated out of CadQuery, written into a small three.js
+scene, and photographed by a headless Chromium: shaded surfaces with visible
+edges, a studio environment so the metal reads as metal, a soft contact shadow
+and an axis triad. No CAD licence and no GPU required.
 
     python render_preview.py
 
-The shading is deliberately simple: one directional light, lambert falloff,
-flat triangle colours. It is there to show the geometry clearly, not to look
-like a product photograph.
+Needs: cadquery, and a chromium/google-chrome binary on PATH (or set CHROME).
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
+import cadquery as cq
 import matplotlib
+import numpy as np
 
-matplotlib.use("Agg")           # write files without needing a display
+matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
-import numpy as np
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 import cycloidal_drive as model
 
-BACKGROUND = "#f7f4ec"
-LIGHT_DIRECTION = np.array([0.42, -0.78, 0.52]) / np.linalg.norm([0.42, -0.78, 0.52])
+IMAGE_DIR = Path("images")
 
-# Tessellation settings per part: fine on the disc where the lobes carry the
-# shape, coarser on the plain cylinders where it makes no visual difference.
-FINE = (0.30, 0.45)
-MEDIUM = (0.45, 0.40)
-COARSE = (0.60, 0.40)
+# One material per part, chosen to read as different steels and castings rather
+# than a set of coloured plastic blocks. Values are linear RGB.
+MATERIALS = {
+    "ring_housing": {"color": [0.62, 0.64, 0.66], "metalness": 0.35, "roughness": 0.52},
+    "base_plate":   {"color": [0.48, 0.50, 0.53], "metalness": 0.40, "roughness": 0.48},
+    "cycloidal_disc": {"color": [0.72, 0.70, 0.66], "metalness": 0.55, "roughness": 0.34},
+    "roller":       {"color": [0.58, 0.56, 0.52], "metalness": 0.70, "roughness": 0.26},
+    "eccentric_cam": {"color": [0.66, 0.67, 0.69], "metalness": 0.60, "roughness": 0.30},
+    "output_plate": {"color": [0.78, 0.76, 0.71], "metalness": 0.45, "roughness": 0.42},
+}
 
-# Vertical offset applied to each part for the exploded view, in millimetres.
-EXPLODE_LIFT = {
+# Vertical offset per part for the exploded view, in millimetres.
+EXPLODE = {
     "base_plate": 0.0,
     "ring_housing": 0.0,
     "roller": 0.0,
-    "cycloidal_disc": 16.0,
-    "eccentric_cam": 34.0,
-    "output_plate": 52.0,
+    "cycloidal_disc": 26.0,
+    "eccentric_cam": 56.0,
+    "output_plate": 84.0,
 }
 
-Triangle = np.ndarray            # shape (n, 3, 3): n triangles of 3 points
+
+def find_chrome() -> str:
+    """Locate a Chromium-family browser; CHROME overrides the search."""
+    override = os.environ.get("CHROME")
+    if override:
+        return override
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            return path
+    raise RuntimeError("no chromium binary found; set CHROME=/path/to/chromium")
 
 
-# ---------------------------------------------------------------------------
-# Turning geometry into shaded triangles
-# ---------------------------------------------------------------------------
-def triangles_of(shape, tolerance: float, angular_tolerance: float) -> Triangle:
-    """Tessellate a solid into triangles in world coordinates."""
-    vertices, faces = shape.val().tessellate(tolerance, angular_tolerance)
-    points = np.array([[v.x, v.y, v.z] for v in vertices])
-    return points[np.array(faces)]
-
-
-def shade(triangles: Triangle, base_colour: tuple[float, float, float]) -> np.ndarray:
+def part_meshes(p: model.Params, exploded: bool) -> list[dict]:
     """
-    One colour per triangle: the part colour scaled by how squarely the face
-    points at the light, plus a small ambient floor so nothing goes black.
-    """
-    edge_a = triangles[:, 1] - triangles[:, 0]
-    edge_b = triangles[:, 2] - triangles[:, 0]
-    normals = np.cross(edge_a, edge_b)
+    Tessellate every part into triangles, in its assembled position.
 
-    lengths = np.linalg.norm(normals, axis=1)
-    lengths[lengths == 0] = 1.0          # degenerate triangles: avoid divide by zero
-    normals = normals / lengths[:, None]
-
-    lambert = np.clip(normals @ LIGHT_DIRECTION, 0.0, 1.0)
-    brightness = 0.32 + 0.68 * lambert
-
-    colour = np.array(base_colour)[None, :] * brightness[:, None] + 0.05
-    return np.clip(colour, 0.0, 1.0)
-
-
-def build_scene(p: model.Params, exploded: bool) -> tuple[Triangle, np.ndarray]:
-    """
-    Assemble the whole model as triangles and colours, optionally pulled apart
-    along Z so the internal parts are visible.
+    Tolerance is deliberately fine on the disc: the lobe profile is the whole
+    point of the part, and a coarse mesh would round the working surface.
     """
     z = model.stack_heights(p)
-    lift = EXPLODE_LIFT if exploded else dict.fromkeys(EXPLODE_LIFT, 0.0)
+    lift = EXPLODE if exploded else {name: 0.0 for name in EXPLODE}
 
-    pieces: list[tuple[Triangle, np.ndarray]] = []
+    parts = []
+    for name, shape in model.part_builders(p).items():
+        translate_z = z[name] + lift[name]
+        solid = shape.val().moved(cq.Location(cq.Vector(0, 0, translate_z)))
 
-    def add(shape, part: str, tessellation) -> None:
-        shape = shape.translate((0, 0, lift[part]))
-        tris = triangles_of(shape, *tessellation)
-        pieces.append((tris, shade(tris, model.PART_COLOURS[part])))
+        tolerance = 0.08 if name == "cycloidal_disc" else 0.15
+        vertices, faces = solid.tessellate(tolerance, 0.25)
 
-    add(model.base_plate(p).translate((0, 0, z["base_plate"])), "base_plate", COARSE)
-    add(model.ring_housing(p).translate((0, 0, z["ring_housing"])), "ring_housing", MEDIUM)
+        positions = []
+        for v in vertices:
+            positions.extend((v.x, v.y, v.z))
 
-    for cx, cy in model.pin_centres(p):
-        add(model.roller(p).translate((cx, cy, z["rollers"])), "roller", FINE)
+        indices = []
+        for f in faces:
+            indices.extend(f)
 
-    add(model.cycloidal_disc(p).translate((0, 0, z["cycloidal_disc"])),
-        "cycloidal_disc", FINE)
-    add(model.eccentric_cam(p).translate((0, 0, z["eccentric_cam"])),
-        "eccentric_cam", FINE)
-    add(model.output_plate(p).translate((0, 0, z["output_plate"])),
-        "output_plate", MEDIUM)
+        material = MATERIALS[name]
+        parts.append({
+            "name": name,
+            "positions": positions,
+            "indices": indices,
+            "color": material["color"],
+            "metalness": material["metalness"],
+            "roughness": material["roughness"],
+        })
 
-    triangles = np.concatenate([piece[0] for piece in pieces])
-    colours = np.concatenate([piece[1] for piece in pieces])
-    return triangles, colours
+        # One roller mesh stands in for all twelve: same triangles, twelve
+        # transforms, which keeps the page a twelfth of the size.
+        if name == "roller":
+            parts[-1]["instances"] = [
+                [p.pin_radius_circle * math.cos(2 * math.pi * k / p.pin_count),
+                 p.pin_radius_circle * math.sin(2 * math.pi * k / p.pin_count),
+                 0.0]
+                for k in range(p.pin_count)
+            ]
+
+    return parts
 
 
-# ---------------------------------------------------------------------------
-# Drawing
-# ---------------------------------------------------------------------------
-def render_scene(triangles: Triangle, colours: np.ndarray, out: Path,
-                 elevation: float, azimuth: float, size: tuple[float, float]) -> None:
-    """Save one orthographic view of a scene."""
-    figure = plt.figure(figsize=size, dpi=150)
-    axes = figure.add_subplot(111, projection="3d")
+PAGE = """<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff; }
+  #stage { position: fixed; inset: 0; }
+  /* the axis triad a CAD viewport always has, bottom left */
+  #triad { position: fixed; left: 26px; bottom: 24px; width: 74px; height: 74px; }
+  #triad text { font: 9px ui-monospace, monospace; fill: #5d6470; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<svg id="triad" viewBox="-40 -40 80 80">
+  <line x1="0" y1="0" x2="30" y2="0" stroke="#c1443a" stroke-width="2"/>
+  <line x1="0" y1="0" x2="0" y2="-30" stroke="#4a9d5b" stroke-width="2"/>
+  <line x1="0" y1="0" x2="-18" y2="18" stroke="#3d6fb5" stroke-width="2"/>
+  <text x="33" y="4">X</text><text x="-3" y="-33">Y</text><text x="-26" y="30">Z</text>
+</svg>
 
-    axes.add_collection3d(
-        Poly3DCollection(
-            triangles,
-            facecolors=colours,
-            linewidths=0.03,
-            edgecolors=(0, 0, 0, 0.05),      # faint seams keep flat faces readable
-            antialiased=False,
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+const DATA = __DATA__;
+const VIEW = __VIEW__;
+
+const stage = document.getElementById("stage");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(2);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+// Studio environment: this is what makes the steel look like steel instead of
+// flat grey plastic. A CAD viewport is lit the same way.
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+// Background: the pale vertical gradient a CAD viewport uses.
+const backdrop = document.createElement("canvas");
+backdrop.width = 8;
+backdrop.height = 256;
+const ctx = backdrop.getContext("2d");
+const gradient = ctx.createLinearGradient(0, 0, 0, 256);
+gradient.addColorStop(0.0, "#ffffff");
+gradient.addColorStop(0.55, "#f2f5f8");
+gradient.addColorStop(1.0, "#d9e0e8");
+ctx.fillStyle = gradient;
+ctx.fillRect(0, 0, 8, 256);
+const bgTexture = new THREE.CanvasTexture(backdrop);
+bgTexture.colorSpace = THREE.SRGBColorSpace;
+scene.background = bgTexture;
+
+const camera = new THREE.PerspectiveCamera(VIEW.fov, window.innerWidth / window.innerHeight, 0.1, 5000);
+
+// Lights: a key light for form, a fill so the shadow side is not black, and a
+// soft top light for the edges. Same three-light setup as a default CAD scene.
+const key = new THREE.DirectionalLight(0xffffff, 2.1);
+key.position.set(VIEW.key.x, VIEW.key.y, VIEW.key.z);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.radius = 4;
+key.shadow.bias = -0.0004;
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0xdfe8f5, 0.9);
+fill.position.set(-1, 0.6, -1.2);
+scene.add(fill);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0xa9b2bd, 0.55));
+
+// Ground: invisible except for the shadow it catches, which is what grounds a
+// CAD render instead of leaving the part floating.
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(4000, 4000),
+  new THREE.ShadowMaterial({ color: 0x4b5563, opacity: 0.28 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = VIEW.groundY;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Build the geometry. The model is Z-up, as a gearbox drawing would be; the
+// scene is Y-up, so the whole assembly is turned once here and lies on the
+// ground plane like a part on a bench.
+const root = new THREE.Group();
+root.rotation.x = -Math.PI / 2;
+
+for (const part of DATA.parts) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(part.positions, 3));
+  geometry.setIndex(part.indices);
+  geometry.computeVertexNormals();
+
+  const material = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setRGB(part.color[0], part.color[1], part.color[2], THREE.SRGBColorSpace),
+    metalness: part.metalness,
+    roughness: part.roughness,
+    envMapIntensity: 1.15,
+  });
+
+  // "Shaded with edges": the silhouette and the feature lines are what make a
+  // CAD image legible, so the edges are drawn over the shaded surface.
+  const edges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(geometry, 24),
+    new THREE.LineBasicMaterial({ color: 0x2f353c, transparent: true, opacity: 0.55 })
+  );
+
+  const transforms = part.instances
+    ? part.instances.map(([x, y, z]) => [x, y, z])
+    : [[0, 0, 0]];
+
+  for (const [x, y, z] of transforms) {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y, z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    root.add(mesh);
+
+    const line = edges.clone();
+    line.position.set(x, y, z);
+    root.add(line);
+  }
+
+}
+
+scene.add(root);
+
+// Frame from the world-space bounds, so the rotation above is accounted for.
+root.updateMatrixWorld(true);
+const box = new THREE.Box3().setFromObject(root);
+
+// Fit the camera to the model, then pull back a little for margin.
+box.expandByScalar(4);
+const size = new THREE.Vector3();
+const centre = new THREE.Vector3();
+box.getSize(size);
+box.getCenter(centre);
+
+const radius = size.length() * 0.5;
+const distance = radius / Math.sin((VIEW.fov * Math.PI) / 360) * VIEW.zoom;
+
+camera.position.set(
+  centre.x + distance * VIEW.dir.x,
+  centre.y + distance * VIEW.dir.y,
+  centre.z + distance * VIEW.dir.z
+);
+camera.lookAt(centre);
+
+key.target.position.copy(centre);
+scene.add(key.target);
+
+renderer.render(scene, camera);
+
+// Signal the screenshot tool that the frame is ready.
+document.title = "READY";
+</script>
+</body></html>
+"""
+
+
+VIEWS = {
+    "assembly": {
+        "fov": 24,
+        "dir": {"x": 0.62, "y": 0.72, "z": 0.55},
+        "key": {"x": 320, "y": 520, "z": 260},
+        "groundY": -6.0,
+        "zoom": 0.86,
+    },
+    "exploded": {
+        "fov": 24,
+        "dir": {"x": 0.60, "y": 0.58, "z": 0.62},
+        "key": {"x": 340, "y": 560, "z": 220},
+        "groundY": -6.0,
+        "zoom": 0.92,
+    },
+}
+
+
+def shoot(html: str, out: Path, width: int = 1800, height: int = 1400) -> None:
+    """Render one HTML page to PNG with a headless browser."""
+    chrome = find_chrome()
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "scene.html"
+        page.write_text(html, encoding="utf-8")
+        subprocess.run(
+            [
+                chrome, "--headless", "--disable-gpu", "--no-sandbox",
+                "--allow-file-access-from-files", "--disable-web-security",
+                "--hide-scrollbars", f"--window-size={width},{height}",
+                "--virtual-time-budget=12000",
+                f"--screenshot={out.resolve()}",
+                page.as_uri(),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-    )
-
-    # Frame the model: cube limits around its centre, slightly tighter than the
-    # bounding box so it fills the image instead of floating in it.
-    points = triangles.reshape(-1, 3)
-    centre = points.mean(axis=0)
-    half_span = (points.max(axis=0) - points.min(axis=0)).max() / 2 * 0.92
-
-    for axis, value in zip(("x", "y", "z"), centre):
-        getattr(axes, f"set_{axis}lim")(value - half_span, value + half_span)
-
-    axes.set_box_aspect((1, 1, 1))
-    axes.view_init(elev=elevation, azim=azimuth)
-    try:
-        axes.set_proj_type("ortho")          # engineering view, not a wide-angle one
-    except (AttributeError, ValueError):
-        pass                                  # older matplotlib: perspective is fine
-    axes.set_axis_off()
-
-    figure.patch.set_facecolor(BACKGROUND)
-    plt.subplots_adjust(0, 0, 1, 1)
-    figure.savefig(out, facecolor=BACKGROUND)
-    plt.close(figure)
     print("wrote", out)
 
 
-def render_disc_profile(p: model.Params, out: Path) -> None:
-    """A 2D drawing of the disc outline against the ring pins."""
+def draw_profile(p: model.Params, out: Path) -> None:
+    """
+    A plan view of the disc on its pin ring, drawn like a drawing sheet: white
+    paper, thin black outlines, chain-dotted centrelines, no shading.
+    """
     outline = np.array(model.disc_profile(p, samples_per_lobe=400))
     centres = np.array(model.pin_centres(p))
 
-    figure, axes = plt.subplots(figsize=(9, 9), dpi=150)
-    figure.patch.set_facecolor(BACKGROUND)
-    axes.set_facecolor(BACKGROUND)
+    figure, axes = plt.subplots(figsize=(9, 9), dpi=170)
+    figure.patch.set_facecolor("white")
+    axes.set_facecolor("white")
 
-    # pitch circle the pin centres sit on
-    angle = np.linspace(0, 2 * math.pi, 600)
+    # centrelines: chain-dotted, the way a drawing marks an axis
+    axis = np.linspace(-p.housing_bore - 6, p.housing_bore + 6, 800)
+    axes.plot(axis, np.zeros_like(axis), linestyle=(0, (9, 3, 1.5, 3)),
+              linewidth=0.6, color="#8a2f2a")
+    axes.plot(np.zeros_like(axis), axis, linestyle=(0, (9, 3, 1.5, 3)),
+              linewidth=0.6, color="#8a2f2a")
+
+    # pin pitch circle
+    angle = np.linspace(0, 2 * math.pi, 720)
     axes.plot(p.pin_radius_circle * np.cos(angle), p.pin_radius_circle * np.sin(angle),
-              "--", linewidth=0.7, color="#a09a8e", zorder=1)
+              linestyle=(0, (7, 2, 1.5, 2)), linewidth=0.7, color="#6b7280")
 
-    # construction lines from the axis to each pin
-    for cx, cy in centres:
-        axes.plot([0, cx], [0, cy], linewidth=0.3, color="#c9c2b4", zorder=0)
-
-    # the pins themselves
+    # pins
     for cx, cy in centres:
         axes.add_patch(plt.Circle((cx, cy), p.roller_radius, fill=False,
-                                  linewidth=1.0, edgecolor="#5c7a52", zorder=2))
+                                  linewidth=1.0, edgecolor="#2b2f36"))
 
-    # the disc
+    # disc
     closed = np.vstack([outline, outline[0]])
-    axes.fill(outline[:, 0], outline[:, 1], color="#c25a35", alpha=0.16, zorder=3)
-    axes.plot(closed[:, 0], closed[:, 1], linewidth=1.6, color="#a8431f", zorder=4)
+    axes.plot(closed[:, 0], closed[:, 1], linewidth=1.6, color="#111418")
+    axes.plot(*zip(*(np.vstack([outline, outline[0]]) * 0)), alpha=0)  # keep limits tidy
 
-    axes.annotate(
-        f"{p.lobes} lobes on the disc  ·  {p.pin_count} ring pins  ·  ratio {p.ratio}:1",
-        xy=(0, -(p.pin_radius_circle + p.roller_radius + 7)),
-        ha="center", va="top", fontsize=11.5, color="#3d3a33",
-    )
+    # bore and output holes, as they are on the part
+    axes.add_patch(plt.Circle((0, 0), p.disc_bore / 2, fill=False, linewidth=1.2, edgecolor="#111418"))
+    for cx, cy in np.array([[p.out_hole_circle * math.cos(2 * math.pi * k / p.out_hole_count),
+                             p.out_hole_circle * math.sin(2 * math.pi * k / p.out_hole_count)]
+                            for k in range(p.out_hole_count)]):
+        axes.add_patch(plt.Circle((cx, cy), p.out_hole_radius, fill=False,
+                                  linewidth=1.0, edgecolor="#111418"))
+
+    # callouts
+    axes.annotate("", xy=(p.disc_radius_max, 0), xytext=(-p.disc_radius_max, 0),
+                  arrowprops={"arrowstyle": "<->", "color": "#2b2f36", "lw": 0.7})
+    axes.text(0, 1.8, f"\u00d8{2 * p.disc_radius_max:.2f}", ha="center", va="bottom",
+              fontsize=10, color="#2b2f36", family="monospace",
+              bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.5})
+
+    axes.text(0, -p.pin_radius_circle - p.roller_radius - 9,
+              f"{p.lobes} lobes  \u00b7  {p.pin_count} pins  \u00b7  {p.ratio}:1",
+              ha="center", va="top", fontsize=11, color="#2b2f36", family="monospace")
 
     axes.set_aspect("equal")
-    axes.set_xlim(-p.housing_bore - 2, p.housing_bore + 2)
-    axes.set_ylim(-p.housing_bore - 12, p.housing_bore + 3)
+    axes.set_xlim(-p.housing_bore - 4, p.housing_bore + 4)
+    axes.set_ylim(-p.housing_bore - 14, p.housing_bore + 4)
     axes.set_axis_off()
 
-    figure.savefig(out, facecolor=BACKGROUND, bbox_inches="tight", pad_inches=0.25)
+    figure.savefig(out, facecolor="white", bbox_inches="tight", pad_inches=0.3)
     plt.close(figure)
     print("wrote", out)
 
 
 def main() -> None:
-    image_dir = Path("images")
-    image_dir.mkdir(exist_ok=True)
-
+    IMAGE_DIR.mkdir(exist_ok=True)
     params = model.Params()
 
-    triangles, colours = build_scene(params, exploded=False)
-    render_scene(triangles, colours, image_dir / "assembly.png",
-                 elevation=24, azimuth=-56, size=(11, 10))
+    for name, view in VIEWS.items():
+        parts = part_meshes(params, exploded=(name == "exploded"))
+        html = PAGE.replace("__DATA__", json.dumps({"parts": parts}))
+        html = html.replace("__VIEW__", json.dumps(view))
+        shoot(html, IMAGE_DIR / f"{name}.png")
 
-    triangles, colours = build_scene(params, exploded=True)
-    render_scene(triangles, colours, image_dir / "exploded.png",
-                 elevation=18, azimuth=-52, size=(10, 11))
-
-    render_disc_profile(params, image_dir / "disc-profile.png")
+    draw_profile(params, IMAGE_DIR / "disc-profile.png")
 
 
 if __name__ == "__main__":

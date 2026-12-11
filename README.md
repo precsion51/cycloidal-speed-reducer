@@ -50,8 +50,28 @@ Everything else — disc thickness, bore, output pin circle, housing wall, shaft
 is a separate parameter with a default in `Params`.
 
 With those values the disc outline runs between **27.60 mm and 30.00 mm** from
-the axis (predicted by `R − pr − 2e` and `R − pr`), the housing bore is 38 mm
-and the outside diameter is 88 mm.
+the axis (predicted by `R − pr − 2e` and `R − pr`), the housing bore is 38 mm,
+the bolt circle 44 mm and the outside diameter 100 mm.
+
+![Assembled](images/assembly.png)
+
+## Machined detail
+
+The gear set is the engineering; these are the features that make the parts
+look and behave like hardware rather than blocks:
+
+- **Bolt bosses with counterbores** on the housing, so socket heads sit flush
+  and the clamp load goes into the wall instead of a thin flange.
+- **Bearing seat** counterbored into the base plate around the input shaft.
+- **Keyway** milled into the driven end of the shaft, so a pulley can be keyed
+  rather than relying on friction.
+- **Raised hub** on the output plate where the drive is taken off.
+- **Chamfers** broken on every machined rim — except the disc outline, which is
+  a working surface and stays sharp.
+
+Each of these is a parameter, and each is checked in `Params.__post_init__`:
+make a boss wider than the wall or a counterbore wider than its boss and the
+model refuses to build rather than exporting something unmanufacturable.
 
 ## What is in here
 
@@ -60,16 +80,16 @@ cycloidal_drive.py       the model: parameters, geometry, checks, exports
 render_preview.py        regenerates the images in this README
 exports/step/            STEP AP214 — parts and the full assembly
 exports/stl/             STL, 0.05 mm tolerance, for printing
-images/                  renders and the 2D disc profile
+images/                  renders and the 2D plan view
 ```
 
 | Part | Solid volume | Rough PLA mass |
 |---|---|---|
 | `cycloidal_disc` | 14.96 cm³ | 18.5 g |
-| `ring_housing` | 17.89 cm³ | 22.2 g |
-| `base_plate` | 29.73 cm³ | 36.9 g |
-| `eccentric_cam` | 7.29 cm³ | 9.0 g |
-| `output_plate` | 12.37 cm³ | 15.3 g |
+| `ring_housing` | 39.96 cm³ | 49.6 g |
+| `base_plate` | 38.15 cm³ | 47.3 g |
+| `eccentric_cam` | 7.21 cm³ | 8.9 g |
+| `output_plate` | 12.80 cm³ | 15.9 g |
 | `roller` × 12 | 0.57 cm³ each | 0.7 g each |
 
 Solid volumes, not print estimates — slicers will use less with any infill
@@ -99,7 +119,7 @@ cleanly and looks smooth at any normal zoom.
 pip install cadquery
 python cycloidal_drive.py          # checks, then writes STEP + STL
 python cycloidal_drive.py --check  # checks only, no files
-python render_preview.py           # rebuild the images above
+python render_preview.py           # rebuild the images above (needs chromium)
 ```
 
 Editing `Params` is the intended way to change the design. The script re-derives
@@ -125,6 +145,9 @@ Run on every execution, on the analytic curve rather than the exported mesh:
   the eccentric boss no longer fits, or let the output holes break through the
   disc outline, and the model raises a clear error instead of quietly exporting
   broken geometry.
+- **Every detail feature fits the material it sits in** — bosses inside the
+  housing wall, counterbores inside their bosses, the keyway shallower than the
+  shaft radius.
 
 Not checked, and worth knowing before trusting it as hardware:
 
