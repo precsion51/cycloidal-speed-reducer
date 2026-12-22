@@ -85,7 +85,6 @@ model refuses to build rather than exporting something unmanufacturable.
 
 ```
 cycloidal_drive.py       the model: parameters, geometry, checks, exports
-render_preview.py        regenerates the images in this README
 exports/step/            STEP AP214 — parts and the full assembly
 exports/stl/             STL, 0.05 mm tolerance, for printing
 images/                  renders and the 2D plan view
@@ -127,7 +126,6 @@ cleanly and looks smooth at any normal zoom.
 pip install cadquery
 python cycloidal_drive.py          # checks, then writes STEP + STL
 python cycloidal_drive.py --check  # checks only, no files
-python render_preview.py           # rebuild the images above (needs chromium)
 ```
 
 Editing `Params` is the intended way to change the design. The script re-derives
