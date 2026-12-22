@@ -1,4 +1,12 @@
-# Cycloidal speed reducer — parametric CAD model
+# Cycloidal speed reducer
+
+## AutoCAD assembly
+
+[Download the AutoCAD DWG](exports/Cycloidal%20reducer.dwg)
+
+The DWG provides an AutoCAD view of the assembled reducer. It was saved in AutoCAD after importing the assembly STEP export; it is not the parametric source. The CadQuery model and STEP and STL exports below remain available for regeneration and other CAD workflows.
+
+## Parametric model and exports
 
 An 11:1 single-stage cycloidal reducer, modelled parametrically in Python with
 [CadQuery](https://cadquery.readthedocs.io/). Every dimension comes from four
