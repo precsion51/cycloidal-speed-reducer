@@ -4,13 +4,9 @@
 
 [Download the AutoCAD DWG](exports/Cycloidal%20reducer.dwg)
 
-The DWG provides an AutoCAD view of the assembled reducer. It was saved in AutoCAD after importing the assembly STEP export; it is not the parametric source. The CadQuery model and STEP and STL exports below remain available for regeneration and other CAD workflows.
+The DWG provides an AutoCAD view of the assembled 11:1 single-stage reducer. It was saved in AutoCAD after importing the existing assembly STEP export; it is not the original parametric source. The STEP and STL exports remain available for other CAD workflows.
 
-## Parametric model and exports
-
-An 11:1 single-stage cycloidal reducer, modelled parametrically in Python with
-[CadQuery](https://cadquery.readthedocs.io/). Every dimension comes from four
-numbers, so the gear set can be resized or re-rated without redrawing anything.
+## STEP and STL exports
 
 The exports are **STEP AP214**, which opens as a solid body in SolidWorks,
 Fusion 360, Inventor, Onshape and FreeCAD, plus **STL** for printing.
@@ -39,9 +35,7 @@ a balance mass or a second disc 180° out of phase to cancel the orbit.
 | Reduction | **11:1**, output rotating opposite to the input |
 | Disc rotation per input turn | 1/11 turn |
 
-The disc turns one lobe-tooth backwards for every input revolution, so the ratio
-is set by the off-by-one between lobes and pins. Change `lobes` to 23 and the
-same script produces a 23:1 set with 24 pins.
+The disc turns one lobe-tooth backwards for every input revolution, so the ratio is set by the off-by-one between lobes and pins.
 
 ![Disc profile](images/disc-profile.png)
 
@@ -53,9 +47,6 @@ same script produces a 23:1 set with 24 pins.
 | `pin_radius_circle` (R) | 34.0 mm | size of the pin ring, and the disc diameter |
 | `eccentricity` (e) | 1.2 mm | orbit of the disc; lobe depth scales with it |
 | `roller_radius` (pr) | 4.0 mm | pin size, and the fillet radius between lobes |
-
-Everything else — disc thickness, bore, output pin circle, housing wall, shaft —
-is a separate parameter with a default in `Params`.
 
 With those values the disc outline runs between **27.60 mm and 30.00 mm** from
 the axis (predicted by `R − pr − 2e` and `R − pr`), the housing bore is 38 mm,
@@ -77,14 +68,10 @@ look and behave like hardware rather than blocks:
 - **Chamfers** broken on every machined rim — except the disc outline, which is
   a working surface and stays sharp.
 
-Each of these is a parameter, and each is checked in `Params.__post_init__`:
-make a boss wider than the wall or a counterbore wider than its boss and the
-model refuses to build rather than exporting something unmanufacturable.
-
 ## What is in here
 
 ```
-cycloidal_drive.py       the model: parameters, geometry, checks, exports
+exports/Cycloidal reducer.dwg   AutoCAD assembly imported from STEP
 exports/step/            STEP AP214 — parts and the full assembly
 exports/stl/             STL, 0.05 mm tolerance, for printing
 images/                  renders and the 2D plan view
@@ -120,21 +107,9 @@ between them and gains 2.4% of section area; the polyline stays within
 SolidWorks it arrives as a closed profile with 660 short lines, which extrudes
 cleanly and looks smooth at any normal zoom.
 
-## Regenerate or modify
+## Model checks and limitations
 
-```bash
-pip install cadquery
-python cycloidal_drive.py          # checks, then writes STEP + STL
-python cycloidal_drive.py --check  # checks only, no files
-```
-
-Editing `Params` is the intended way to change the design. The script re-derives
-the disc profile, the housing bore, the pin circle and the output pin circle from
-the new numbers.
-
-## What the script checks, and what it does not
-
-Run on every execution, on the analytic curve rather than the exported mesh:
+The original model was checked on the analytic curve rather than the exported mesh:
 
 - **The disc touches the pins and never crosses them.** Minimum clearance from
   the outline to any pin centre is 4.0000 mm against a 4.0 mm roller radius —
@@ -147,10 +122,6 @@ Run on every execution, on the analytic curve rather than the exported mesh:
   housing against the base. Largest intersection: 0.0000 mm³.
 - **Every exported solid is valid** and re-imports from STEP as a single solid
   (17 in the assembly).
-- **Impossible parameters are rejected up front.** Shrink the disc bore until
-  the eccentric boss no longer fits, or let the output holes break through the
-  disc outline, and the model raises a clear error instead of quietly exporting
-  broken geometry.
 - **Every detail feature fits the material it sits in** — bosses inside the
   housing wall, counterbores inside their bosses, the keyway shallower than the
   shaft radius.
